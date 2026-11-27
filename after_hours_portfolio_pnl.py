@@ -517,6 +517,24 @@ def fetch_quote_snapshot(ticker: str, *, allow_numeric_symbol: bool = False) -> 
                 post_source = None
                 extended_hours_session = None
 
+    snapshot_pre_asof = None
+    if current_extended_session_bucket() == "pre_market" and premarket is None:
+        # Intraday bars can lag the quote endpoint after a market holiday.
+        try:
+            snapshot = yf.Ticker(ticker).info or {}
+            value = float(snapshot.get("preMarketPrice"))
+            stamp = datetime.fromtimestamp(float(snapshot.get("preMarketTime")), UTC).astimezone(EASTERN_OFFSET)
+            age = (now_eastern() - stamp).total_seconds()
+            if math.isfinite(value) and value > 0 and 0 <= age <= 900 and stamp.date() == now_eastern().date():
+                premarket = value
+                premarket_source = "yahoo_pre"
+                premarket_session = "overnight_pre_market"
+                snapshot_pre_asof = stamp.isoformat()
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+        except Exception:
+            pass
+
     robinhood_quote = fetch_robinhood_quote_snapshot(ticker) if _USE_ROBINHOOD else {}
     if robinhood_quote.get("session") in {"overnight", "pre_market"}:
         if robinhood_quote.get("session") == "pre_market":
@@ -544,7 +562,7 @@ def fetch_quote_snapshot(ticker: str, *, allow_numeric_symbol: bool = False) -> 
         "overnight_timestamp": robinhood_quote.get("timestamp"),
         "regular_date": (batch_quote or {}).get("regular_date"),
         "yahoo_post_asof": (batch_quote or {}).get("yahoo_post_asof"),
-        "yahoo_pre_asof": (batch_quote or {}).get("yahoo_pre_asof"),
+        "yahoo_pre_asof": snapshot_pre_asof or (batch_quote or {}).get("yahoo_pre_asof"),
     }
 
 

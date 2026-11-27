@@ -9,6 +9,22 @@ import after_hours_portfolio_pnl as ah
 
 
 class ExtendedSessionTests(unittest.TestCase):
+    def test_snapshot_premarket_fallback_after_holiday(self):
+        now = datetime.fromisoformat("2026-11-27T04:10:00-05:00")
+        for timestamp, expected in [("2026-11-27T04:09:00-05:00", 160.53),
+                                    ("2026-11-25T08:00:00-05:00", None)]:
+            with self.subTest(timestamp=timestamp), patch.object(
+                ah, "_BATCH_QUOTES", {"XLK": {"regular": 155.81, "post": 156.92, "post_source": "yahoo_post"}}
+            ), patch.object(ah, "_USE_ROBINHOOD", False), patch.object(
+                ah, "now_eastern", return_value=now
+            ), patch.object(ah, "current_extended_session_bucket", return_value="pre_market"), patch.object(ah.yf, "Ticker") as ticker:
+                ticker.return_value.info = {"preMarketPrice": 160.53, "preMarketTime": datetime.fromisoformat(timestamp).timestamp()}
+                quote = ah.fetch_quote_snapshot("XLK")
+                self.assertEqual(quote["premarket"], expected)
+                if expected is not None:
+                    self.assertEqual(ah.choose_after_hours_price("XLK", quote, {}), (160.53, "yahoo_pre"))
+                    self.assertEqual(quote["yahoo_pre_asof"], timestamp)
+
     def test_xqqi_proxy_uses_qqqi_percentage_return(self):
         quotes = {
             "XQQI": {"regular": 40.0, "regular_date": "2026-11-17"},
