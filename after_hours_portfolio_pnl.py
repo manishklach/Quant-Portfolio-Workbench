@@ -72,8 +72,8 @@ DRAM_PROXY_MAP = {
 }
 LEVERAGED_PROXY_MAP = {
     "MUU": {"underlying": "MU", "leverage": 2.0, "label": "Direxion Daily MU Bull 2X ETF"},
-    "QQQI": {"underlying": "QQQ", "leverage": 1.0, "label": "QQQ Income ETF proxy", "max_direct_ah_proxy_gap": 0.0075},
-    "XQQI": {"underlying": "QQQI", "leverage": 1.5, "label": "Estimated 1.5x QQQI return", "prefer_proxy": True},
+    "QQQI": {"underlying": "QQQ", "leverage": 1.0, "label": "Estimated 1x QQQ return", "prefer_proxy": True},
+    "XQQI": {"underlying": "QQQ", "leverage": 1.5, "label": "Estimated 1.5x QQQ return", "prefer_proxy": True},
 }
 
 REGULAR_OPEN = time(9, 30)
@@ -518,24 +518,60 @@ def fetch_quote_snapshot(ticker: str, *, allow_numeric_symbol: bool = False) -> 
                 extended_hours_session = None
 
     snapshot_pre_asof = None
-    if current_extended_session_bucket() == "pre_market" and premarket is None:
+    regular_date = (batch_quote or {}).get("regular_date")
+    if current_extended_session_bucket() == "pre_market":
         # Intraday bars can lag the quote endpoint after a market holiday.
         try:
             snapshot = yf.Ticker(ticker).info or {}
+            # The last 15:59 bar is not the exchange close on half-days.
+            close_value = snapshot.get("regularMarketPrice")
+            close_time = snapshot.get("regularMarketTime")
+            if close_value is not None and close_time is not None:
+                close_stamp = datetime.fromtimestamp(float(close_time), UTC).astimezone(EASTERN_OFFSET)
+                close_value = float(close_value)
+                if (math.isfinite(close_value) and close_value > 0
+                        and close_stamp.date() < now_eastern().date()
+                        and (not regular_date or close_stamp.date().isoformat() >= str(regular_date))):
+                    regular = close_value
+                    regular_date = close_stamp.date().isoformat()
+                    if batch_quote is not None:
+                        batch_quote["regular"] = regular
+                        batch_quote["regular_date"] = regular_date
             value = float(snapshot.get("preMarketPrice"))
             stamp = datetime.fromtimestamp(float(snapshot.get("preMarketTime")), UTC).astimezone(EASTERN_OFFSET)
             age = (now_eastern() - stamp).total_seconds()
             if math.isfinite(value) and value > 0 and 0 <= age <= 900 and stamp.date() == now_eastern().date():
-                premarket = value
-                premarket_source = "yahoo_pre"
-                premarket_session = "overnight_pre_market"
-                snapshot_pre_asof = stamp.isoformat()
+                bar_stamp = (batch_quote or {}).get("yahoo_pre_asof")
+                if not bar_stamp or stamp >= datetime.fromisoformat(str(bar_stamp)):
+                    premarket = value
+                    premarket_source = "yahoo_pre"
+                    premarket_session = "overnight_pre_market"
+                    snapshot_pre_asof = stamp.isoformat()
         except (TypeError, ValueError, OverflowError, OSError):
             pass
         except Exception:
             pass
 
+    # A fresh snapshot may be unavailable while an old intraday bar remains.
+    # Validate the selected bar too, not just the snapshot replacement.
+    if premarket is not None:
+        try:
+            stamp = datetime.fromisoformat(str(snapshot_pre_asof or (batch_quote or {}).get("yahoo_pre_asof")))
+            age = (now_eastern() - stamp).total_seconds()
+            if not 0 <= age <= 900:
+                premarket = premarket_source = premarket_session = None
+        except (TypeError, ValueError):
+            premarket = premarket_source = premarket_session = None
+
     robinhood_quote = fetch_robinhood_quote_snapshot(ticker) if _USE_ROBINHOOD else {}
+    if robinhood_quote.get("session") in {"overnight", "pre_market"}:
+        try:
+            stamp = datetime.fromisoformat(str(robinhood_quote.get("timestamp")).replace("Z", "+00:00"))
+            age = (now_eastern() - stamp).total_seconds()
+            if not 0 <= age <= 900:
+                robinhood_quote = {}
+        except (TypeError, ValueError):
+            robinhood_quote = {}
     if robinhood_quote.get("session") in {"overnight", "pre_market"}:
         if robinhood_quote.get("session") == "pre_market":
             premarket = robinhood_quote.get("non_regular")
@@ -560,7 +596,7 @@ def fetch_quote_snapshot(ticker: str, *, allow_numeric_symbol: bool = False) -> 
         "premarket_source": premarket_source,
         "premarket_session": premarket_session,
         "overnight_timestamp": robinhood_quote.get("timestamp"),
-        "regular_date": (batch_quote or {}).get("regular_date"),
+        "regular_date": regular_date,
         "yahoo_post_asof": (batch_quote or {}).get("yahoo_post_asof"),
         "yahoo_pre_asof": snapshot_pre_asof or (batch_quote or {}).get("yahoo_pre_asof"),
     }
@@ -597,19 +633,12 @@ def choose_after_hours_price(
             if premarket_price is not None:
                 return premarket_price, premarket_source
 
-        # Fallback order for weekend gaps / unavailable session-specific prints:
-        # prefer any other non-regular quote before giving up.
-        if premarket_price is not None:
-            return premarket_price, premarket_source
-        if overnight_price is not None:
-            return overnight_price, overnight_source
-        if post_price is not None:
-            return post_price, post_source
-        if not prefer_perp:
-            return None, None
+        # A completed after-hours print is not an overnight quote.
+        return None, None
 
-    if current_extended_session_bucket() == "pre_market" and quote.get("premarket") is not None:
-        return quote["premarket"], quote.get("premarket_source")
+    if current_extended_session_bucket() == "pre_market":
+        # Missing current premarket is not yesterday's completed AH session.
+        return quote.get("premarket"), quote.get("premarket_source")
     after_hours_price = quote.get("post")
     after_hours_source = quote.get("post_source")
     if after_hours_price is None:
@@ -855,7 +884,7 @@ def build_leveraged_proxy_snapshot(
     if regular is None or after_hours_price is None or regular == 0:
         return {}
 
-    if ticker == "XQQI":
+    if ticker in {"XQQI", "QQQI"}:
         target = quote_cache.get(ticker, {})
         session = current_extended_session_bucket()
         expected_source = "yahoo_pre" if session == "pre_market" else "yahoo_post"
@@ -927,6 +956,24 @@ def first_non_null(series: pd.Series):
     return non_null.iloc[0] if not non_null.empty else None
 
 
+def inconsistent_option_symbols(holdings: pd.DataFrame) -> set[str]:
+    """Flag contradictory same-expiry marks; do not invent replacement prices."""
+    flagged: set[str] = set()
+    options = holdings[holdings["Is Option"]]
+    for _, group in options.groupby(["Underlying", "Expiration", "Opt Type"]):
+        rows = list(group.sort_values("Strike Price").iterrows())
+        for (_, low), (_, high) in zip(rows, rows[1:]):
+            width = float(high["Strike Price"] - low["Strike Price"])
+            if width <= 0:
+                continue
+            difference = float(low["Price Numeric"] - high["Price Numeric"])
+            if low["Opt Type"] == "P":
+                difference = -difference
+            if difference < -0.01 or difference > width + 0.01:
+                flagged.update([str(low["Symbol"]), str(high["Symbol"])])
+    return flagged
+
+
 def build_after_hours_report(
     csv_path: Path,
     prefer_perp: bool = False,
@@ -935,7 +982,8 @@ def build_after_hours_report(
     use_robinhood: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     holdings = load_schwab_holdings(csv_path)
-    set_use_robinhood(use_robinhood)
+    suspect_symbols = inconsistent_option_symbols(holdings)
+    set_use_robinhood(use_robinhood or overnight)
 
     unique_tickers = {str(ticker).strip().upper() for ticker in holdings["Underlying"].dropna().astype(str)}
     unique_tickers.update({"XLK", "SPY", "QQQ"})
@@ -1088,6 +1136,7 @@ def build_after_hours_report(
                 "estimated_ah_price": ah_mark,
                 "estimated_ah_pl": ah_pl,
                 "pricing_method": pricing_method,
+                "mark_warning": "inconsistent_same_expiry_marks" if str(row.get("Symbol")) in suspect_symbols else "",
             }
         )
 
@@ -1203,7 +1252,7 @@ def main() -> int:
     parser.add_argument("--list-perps", action="store_true", help="Print held tickers that have supported perp-based pricing sources")
     parser.add_argument("--prefer-perp", action="store_true", help="Prefer active Hyperliquid equity perpetual midpoints over Yahoo post/pre-market when available")
     parser.add_argument("--prefer-etf-proxy", action="store_true", help="Prefer ETF basket proxy pricing for supported ETFs like DRAM")
-    parser.add_argument("--overnight", action="store_true", help="Use overnight/pre-market quotes only from Yahoo when available; separate from the default post-market path.")
+    parser.add_argument("--overnight", action="store_true", help="Use overnight/pre-market quotes; automatically enable Robinhood lookup. Missing quotes remain unavailable, not stale AH prints.")
     parser.add_argument("--robinhood", action="store_true", help="Enable Robinhood 24h quote scraping (slow, off by default)")
     args = parser.parse_args()
 
@@ -1361,9 +1410,17 @@ def main() -> int:
     print("=" * 88)
     print("Check bar_asof_et: completed-session AH prints are not live overnight quotes.")
     print("Option P/L is modeled from the underlying move, not executable option quotes.")
-    print("XQQI prefers a 1.5x QQQI percentage-return estimate when available; not a traded quote or distribution-adjusted return.")
+    suspect = positions[positions["mark_warning"] != ""]
+    if not suspect.empty:
+        print("WARNING: Contradictory option marks affect: " + ", ".join(sorted(suspect["ticker"].unique()))
+              + ". Their modeled P/L is unreliable; no automatic add-back is applied.")
+    print("QQQI uses an estimated 1x QQQ return; XQQI uses 1.5x. Proxies, not traded ETF quotes or distribution-adjusted returns.")
     print("\nBy Ticker")
     print(by_ticker.to_string(index=False))
+    missing_quotes = positions[positions["after_hours_underlying"].isna() & (positions["ticker"] != "SNAXX") & positions["ticker"].str.match(r"^[A-Z]+$")]
+    if not missing_quotes.empty:
+        print("WARNING: No extended quote for " + ", ".join(sorted(missing_quotes["ticker"].unique()))
+              + ". Their zero P/L is a missing estimate, not a confirmed unchanged value.")
     print("\nTotals")
     print(f"Current Market Value: ${total_market_value:,.2f}")
     print(f"Estimated After-Hours P/L: ${total_ah_pl:,.2f}")

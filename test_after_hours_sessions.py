@@ -9,6 +9,50 @@ import after_hours_portfolio_pnl as ah
 
 
 class ExtendedSessionTests(unittest.TestCase):
+    def test_stale_premarket_bar_is_rejected(self):
+        now = datetime.fromisoformat("2026-12-11T06:30:00-05:00")
+        quote = {"regular": 154.2, "premarket": 154.95, "premarket_source": "yahoo_pre",
+                 "yahoo_pre_asof": "2026-12-11T05:51:00-05:00", "post": 153.7,
+                 "post_source": "yahoo_post"}
+        with patch.object(ah, "_BATCH_QUOTES", {"XLK": quote}), patch.object(ah, "_USE_ROBINHOOD", False), patch.object(ah, "now_eastern", return_value=now), patch.object(ah, "current_extended_session_bucket", return_value="pre_market"), patch.object(ah.yf, "Ticker") as ticker:
+            ticker.return_value.info = {}
+            result = ah.fetch_quote_snapshot("XLK")
+            self.assertIsNone(result["premarket"])
+            self.assertEqual(ah.choose_after_hours_price("XLK", result, {}), (None, None))
+
+    def test_premarket_does_not_use_previous_ah(self):
+        with patch.object(ah, "current_extended_session_bucket", return_value="pre_market"):
+            self.assertEqual(ah.choose_after_hours_price("XLK", {"post": 153.7, "post_source": "yahoo_post"}, {}), (None, None))
+
+    def test_inconsistent_call_marks_flagged_not_put_credit_value(self):
+        rows = pd.DataFrame([
+            {"Symbol": "C100", "Underlying": "TEST", "Expiration": "01/15/2027", "Opt Type": "C", "Strike Price": 100, "Price Numeric": 1, "Is Option": True},
+            {"Symbol": "C110", "Underlying": "TEST", "Expiration": "01/15/2027", "Opt Type": "C", "Strike Price": 110, "Price Numeric": 2, "Is Option": True},
+            {"Symbol": "P30", "Underlying": "TEST", "Expiration": "01/15/2027", "Opt Type": "P", "Strike Price": 30, "Price Numeric": 7.7, "Is Option": True},
+            {"Symbol": "P40", "Underlying": "TEST", "Expiration": "01/15/2027", "Opt Type": "P", "Strike Price": 40, "Price Numeric": 12.55, "Is Option": True},
+        ])
+        self.assertEqual(ah.inconsistent_option_symbols(rows), {"C100", "C110"})
+
+    def test_both_income_etfs_use_fresh_qqq_premarket(self):
+        quotes = {
+            "QQQ": {"regular": 650.0, "premarket": 656.5, "premarket_source": "yahoo_pre", "regular_date": "2026-11-27", "yahoo_pre_asof": "2026-11-30T05:00:00-05:00"},
+            "QQQI": {"regular": 48.59, "regular_date": "2026-11-27"},
+            "XQQI": {"regular": 41.09, "regular_date": "2026-11-27"},
+        }
+        with patch.object(ah, "current_extended_session_bucket", return_value="pre_market"), patch.object(ah, "now_eastern", return_value=datetime.fromisoformat("2026-11-30T05:01:00-05:00")):
+            for ticker, expected in [("QQQI", 0.01), ("XQQI", 0.015)]:
+                result = ah.build_leveraged_proxy_snapshot(ticker, {}, False, quotes)
+                self.assertAlmostEqual(result["leveraged_return"], expected)
+                self.assertEqual(result["underlying"], "QQQ")
+                self.assertTrue(ah.LEVERAGED_PROXY_MAP[ticker]["prefer_proxy"])
+
+    def test_official_close_replaces_half_day_afternoon_bar(self):
+        with patch.object(ah, "_BATCH_QUOTES", {"XLK": {"regular": 159.90, "regular_date": "2026-11-27", "post": 159.85, "post_source": "yahoo_post"}}), patch.object(ah, "_USE_ROBINHOOD", False), patch.object(ah, "current_extended_session_bucket", return_value="pre_market"), patch.object(ah, "now_eastern", return_value=datetime.fromisoformat("2026-11-30T05:01:00-05:00")), patch.object(ah.yf, "Ticker") as ticker:
+            ticker.return_value.info = {"regularMarketPrice": 160.15, "regularMarketTime": datetime.fromisoformat("2026-11-27T13:00:00-05:00").timestamp()}
+            quote = ah.fetch_quote_snapshot("XLK")
+            self.assertEqual(quote["regular"], 160.15)
+            self.assertEqual(quote["regular_date"], "2026-11-27")
+
     def test_snapshot_premarket_fallback_after_holiday(self):
         now = datetime.fromisoformat("2026-11-27T04:10:00-05:00")
         for timestamp, expected in [("2026-11-27T04:09:00-05:00", 160.53),
@@ -25,23 +69,23 @@ class ExtendedSessionTests(unittest.TestCase):
                     self.assertEqual(ah.choose_after_hours_price("XLK", quote, {}), (160.53, "yahoo_pre"))
                     self.assertEqual(quote["yahoo_pre_asof"], timestamp)
 
-    def test_xqqi_proxy_uses_qqqi_percentage_return(self):
+    def test_xqqi_proxy_uses_qqq_percentage_return(self):
         quotes = {
             "XQQI": {"regular": 40.0, "regular_date": "2026-11-17"},
-            "QQQI": {"regular": 50.0, "post": 50.5, "post_source": "yahoo_post", "regular_date": "2026-11-17", "yahoo_post_asof": "2026-11-17T19:59:00-05:00"},
+            "QQQ": {"regular": 500.0, "post": 505.0, "post_source": "yahoo_post", "regular_date": "2026-11-17", "yahoo_post_asof": "2026-11-17T19:59:00-05:00"},
         }
         with patch.object(ah, "current_extended_session_bucket", return_value="overnight"):
             result = ah.build_leveraged_proxy_snapshot("XQQI", {}, False, quotes)
         self.assertAlmostEqual(result["leveraged_return"], 0.015)
         self.assertAlmostEqual(40 * (1 + result["leveraged_return"]), 40.60)
-        self.assertEqual(result["underlying"], "QQQI")
+        self.assertEqual(result["underlying"], "QQQ")
         quotes["XQQI"]["regular_date"] = "2026-11-16"
         self.assertEqual(ah.build_leveraged_proxy_snapshot("XQQI", {}, False, quotes), {})
 
     def test_xqqi_rejects_ah_fallback_during_premarket(self):
         quotes = {
             "XQQI": {"regular_date": "2026-11-17"},
-            "QQQI": {"regular": 50.0, "post": 51.0, "post_source": "yahoo_post", "regular_date": "2026-11-17", "yahoo_post_asof": "2026-11-17T19:59:00-05:00"},
+            "QQQ": {"regular": 500.0, "post": 510.0, "post_source": "yahoo_post", "regular_date": "2026-11-17", "yahoo_post_asof": "2026-11-17T19:59:00-05:00"},
         }
         with patch.object(ah, "current_extended_session_bucket", return_value="pre_market"):
             self.assertEqual(ah.build_leveraged_proxy_snapshot("XQQI", {}, False, quotes), {})
