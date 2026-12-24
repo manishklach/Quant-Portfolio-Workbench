@@ -9,6 +9,23 @@ import after_hours_portfolio_pnl as ah
 
 
 class ExtendedSessionTests(unittest.TestCase):
+    def test_half_day_separates_regular_and_post_bars(self):
+        stamps = pd.DatetimeIndex([
+            "2026-12-23 13:00", "2026-12-23 15:59", "2026-12-24 12:59",
+            "2026-12-24 13:00", "2026-12-24 13:45",
+        ], tz=ah.EASTERN_OFFSET)
+        bars = pd.DataFrame({("Close", "XLK"): [160, 161, 162, 163, 164]}, index=stamps)
+        for stamp, expected in zip(stamps, [None, None, None, "post_market", "post_market"]):
+            self.assertEqual(ah.current_extended_session_bucket(stamp), expected)
+            self.assertEqual(ah.classify_extended_session(stamp.isoformat()), expected)
+        with patch.object(ah.yf, "download", return_value=bars), patch.object(
+            ah, "now_eastern", return_value=stamps[-1]
+        ):
+            quote = ah.build_batch_quote_cache(["XLK"])["XLK"]
+        self.assertEqual(quote["previous_close"], 161)
+        self.assertEqual(quote["regular"], 162)
+        self.assertEqual(quote["post"], 164)
+
     def test_stale_premarket_bar_is_rejected(self):
         now = datetime.fromisoformat("2026-12-11T06:30:00-05:00")
         quote = {"regular": 154.2, "premarket": 154.95, "premarket_source": "yahoo_pre",

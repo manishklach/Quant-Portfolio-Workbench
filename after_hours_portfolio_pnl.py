@@ -19,7 +19,7 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import StringIO
-from datetime import datetime, time, timezone
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -83,6 +83,16 @@ OVERNIGHT_END = time(4, 0)
 PREMARKET_START = time(4, 0)
 
 
+def equity_close(day: date) -> time:
+    # Recurring US equity half-days: Friday after Thanksgiving, and
+    # July 3 / December 24 when they aren't weekend or observed holidays.
+    if (day.month == 11 and day.weekday() == 4 and 23 <= day.day <= 29) or (
+        (day.month, day.day) in {(7, 3), (12, 24)} and day.weekday() < 4
+    ):
+        return time(13)
+    return REGULAR_CLOSE
+
+
 def now_eastern() -> datetime:
     return datetime.now(UTC).astimezone(EASTERN_OFFSET)
 
@@ -95,7 +105,7 @@ def current_extended_session_bucket(now_dt: datetime | None = None) -> str | Non
         return "overnight"
     if PREMARKET_START <= local_time < REGULAR_OPEN:
         return "pre_market"
-    if REGULAR_CLOSE <= local_time < POST_MARKET_CLOSE:
+    if equity_close(now_dt.date()) <= local_time < POST_MARKET_CLOSE:
         return "post_market"
     return None
 
@@ -120,7 +130,7 @@ def classify_extended_session(timestamp_text: str | None) -> str | None:
         return None
 
     ts_time = dt.timetz().replace(tzinfo=None)
-    if REGULAR_CLOSE <= ts_time < POST_MARKET_CLOSE:
+    if equity_close(dt.date()) <= ts_time < POST_MARKET_CLOSE:
         return "post_market"
     if ts_time >= POST_MARKET_CLOSE or ts_time < OVERNIGHT_END:
         return "overnight"
@@ -270,14 +280,15 @@ def build_batch_quote_cache(tickers: list[str]) -> dict[str, dict[str, float | s
         frame = pd.DataFrame({"price": series.to_numpy()}, index=eastern_index)
         latest_date = frame.index[-1].date()
         latest_day_frame = frame[frame.index.date == latest_date]
-        # Exclude the 16:00 bar. Yahoo's 5-minute pre/post feed can place a distorted
-        # closing-cross print there, which should not anchor regular-session option repricing.
-        regular_mask = latest_day_frame.index.indexer_between_time("09:30", "15:59")
-        regular_frame = latest_day_frame.iloc[regular_mask] if len(regular_mask) else latest_day_frame.iloc[0:0]
+        # Each day has its own boundary, including the prior premarket anchor.
+        closes = {day: equity_close(day) for day in set(frame.index.date)}
+        regular_mask = [
+            REGULAR_OPEN <= stamp.time() < closes[stamp.date()] for stamp in frame.index
+        ]
+        any_regular_frame = frame.loc[regular_mask]
+        regular_frame = any_regular_frame[any_regular_frame.index.date == latest_date]
         regular = None
         previous_close = None
-        any_regular_mask = frame.index.indexer_between_time("09:30", "15:59")
-        any_regular_frame = frame.iloc[any_regular_mask] if len(any_regular_mask) else frame.iloc[0:0]
 
         regular_dates = sorted(set(any_regular_frame.index.date)) if not any_regular_frame.empty else []
         if not regular_frame.empty:
@@ -314,7 +325,7 @@ def build_batch_quote_cache(tickers: list[str]) -> dict[str, dict[str, float | s
         post_day_frame = frame[frame.index.date == regular_dates[-1]] if regular_dates else frame.iloc[0:0]
         post_frame = post_day_frame[
             post_day_frame.index.map(
-                lambda ts: REGULAR_CLOSE <= ts.timetz().replace(tzinfo=None) < POST_MARKET_CLOSE
+                lambda ts: closes[ts.date()] <= ts.time() < POST_MARKET_CLOSE
             )
         ]
         if not post_frame.empty:
@@ -994,10 +1005,14 @@ def build_after_hours_report(
     )
     if "DRAM" in unique_tickers:
         unique_tickers.update({"MU", "SNDK", "STX", "WDC", "000660.KS", "005930.KS", "285A.T", "2408.TW", "2344.TW", "603986.SS"})
+    unique_tickers.discard("SNAXX")
     batch_quotes = build_batch_quote_cache(sorted(unique_tickers))
     set_batch_quotes(batch_quotes)
 
-    quote_cache: dict[str, dict[str, float | str | None]] = {}
+    quote_cache: dict[str, dict[str, float | str | None]] = {
+        "SNAXX": {"regular": 1.0, "previous_close": 1.0, "post": None, "post_source": None,
+                  "extended_hours_session": None, "exchange": None}
+    }
     perp_cache = fetch_equity_perp_snapshots()
     direct_perp_cache: dict[str, dict[str, float | str | None]] = {}
     for config in DIRECT_PERP_CONFIG.values():
